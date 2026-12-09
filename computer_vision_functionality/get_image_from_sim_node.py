@@ -1,138 +1,68 @@
-#! /usr/bin/env python3
-import rclpy
-from rclpy.node import Node
-
-from .agrotechsimapi import *
-
+"""Publish simulator camera captures and uncalibrated camera information."""
 import cv2
-from cv_bridge import CvBridge
+from .image_conversion import array_to_image
+from sensor_msgs.msg import CameraInfo, Image
+from agrotechsimapi import CaptureType
 
-from sensor_msgs.msg import Image,CameraInfo
+from .common import SimulatorNode, run_node
 
-import numpy as np
 
-class ImageFromAirsimNode(Node):
-
+class ImageFromSimNode(SimulatorNode):
     def __init__(self):
-
-        """
-        When an instance of the Node class is initialized,
-        a client is created to connect to AirSim, 
-        as well as a publisher with a timer that will save the image 
-        from the camera to the topic
-        """
-
-        super().__init__("image_from_sim")
-        self.get_logger().info("Image_from_sim_node has been started")
-        self.declare_parameter('host_ip', "172.18.96.1")
-        self.declare_parameter('port', 41451)
-        
-        HOST = self.get_parameter('host_ip').get_parameter_value().string_value
-        PORT = self.get_parameter('port').get_parameter_value().integer_value
-        
-        self.sim_client = MultirotorClient(ip = HOST, port = PORT)
- 
-        self.is_connected_to_server = self.connect_to_server()
-
-        self.cv_bridge = CvBridge()
-
-        self.image_from_sim_publisher_ = self.create_publisher(msg_type = Image, 
-                                                                topic = "/drone_vision/image_from_sim",
-                                                                qos_profile = 10)
-        self.camera_info_publisher_ = self.create_publisher(msg_type = CameraInfo,
-                                                            topic = "/drone_vision/camera_info",
-                                                            qos_profile = 10)
-        self.camera_info = None
-
-        
-        self.publisher_timer_ = self.create_timer(timer_period_sec = 0.05, callback = self.image_callback)
-
-    def connect_to_server(self) -> bool:
-        """
-        Connects to the airsim API and returns a status flag
-
-        Returns:
-            bool: connecting status
-        """
-
+        super().__init__("image_from_sim", default_rate_hz=1.0)
+        self.declare_parameter("camera_id", 0)
+        self.declare_parameter("capture_type", "color")
+        self.declare_parameter("frame_id", "camera")
+        self.declare_parameter("camera_matrix", [0.0] * 9)
+        self.declare_parameter("distortion_coefficients", [0.0] * 5)
+        self.declare_parameter("image_topic", "/drone_vision/image_from_sim")
+        self.declare_parameter("camera_info_topic", "/drone_vision/camera_info")
+        self.camera_id = int(self.get_parameter("camera_id").value)
+        capture_name = self.get_parameter("capture_type").value
         try:
-            self.get_logger().info("Connecting to server...") 
-            self.sim_client.confirmConnection()
-            self.get_logger().info("Connection successful!") 
+            self.capture_type = CaptureType[capture_name]
+        except KeyError as exc:
+            raise ValueError(f"Unknown capture_type: {capture_name}") from exc
+        self.frame_id = self.get_parameter("frame_id").value
+        self.image_pub = self.create_publisher(Image, self.get_parameter("image_topic").value, 10)
+        self.info_pub = self.create_publisher(CameraInfo, self.get_parameter("camera_info_topic").value, 10)
+        self.create_timer(self.period, self.poll)
 
-            return True
-        
-        except NameError:
-            self.get_logger().info("Connection error")
-            self.get_logger().info(str(NameError))
-            return False
+    def publish_data(self):
+        publish_image(self, self.client.get_camera_capture(camera_id=self.camera_id, type=self.capture_type))
 
-    def get_image_from_sim(self) -> np.ndarray:
-        """
-        Accesses the API and receives an image from the camera, 
-        converts it into a format for working in openCV
 
-        Returns:
-            ndarray: openCV image
-        """
+def publish_image(self, image):
+    if image is None or image.size == 0:
+        return
+    if image.ndim == 3 and image.shape[2] == 4:
+        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    if image.ndim == 3 and image.shape[2] == 3:
+        encoding = "bgr8"
+    elif image.ndim == 2:
+        encoding = "mono8"
+    else:
+        raise ValueError(f"Unsupported image shape: {image.shape}")
+    msg = array_to_image(image, encoding=encoding)
+    msg.header.stamp = self.get_clock().now().to_msg()
+    msg.header.frame_id = self.frame_id
+    info = CameraInfo()
+    info.header = msg.header
+    info.height, info.width = image.shape[:2]
+    matrix = list(self.get_parameter("camera_matrix").value)
+    if len(matrix) != 9:
+        raise ValueError("camera_matrix must contain 9 values")
+    if matrix[0] > 0 and matrix[4] > 0:
+        info.k = [float(v) for v in matrix]
+        info.p = [info.k[0], info.k[1], info.k[2], 0.0,
+                  info.k[3], info.k[4], info.k[5], 0.0,
+                  info.k[6], info.k[7], info.k[8], 0.0]
+        info.d = [float(v) for v in self.get_parameter("distortion_coefficients").value]
+        info.distortion_model = "plumb_bob"
+    # K[0] == 0 marks the camera as uncalibrated, per ROS CameraInfo.
+    self.info_pub.publish(info)
+    self.image_pub.publish(msg)
 
-        raw_image_from_airsim = self.sim_client.simGetImage(camera_name = "0", image_type =  ImageType.Scene)
-        raw_cv2_image = cv2.imdecode(string_to_uint8_array(bstr = raw_image_from_airsim), flags = cv2.IMREAD_UNCHANGED)
-            
-        return raw_cv2_image
 
-    def image_callback(self):
-        """
-        Saves the image from the camera to the topic 
-        if there was a connection to the server
-        """
-
-        if self.is_connected_to_server is True:
-            image_to_bridge = self.get_image_from_sim()
-            self.GetCameraInfo()
-            
-
-            rgb_image_to_bridge = cv2.cvtColor(src = image_to_bridge, code = cv2.COLOR_RGBA2BGR)
-            
-            image_to_msg = self.cv_bridge.cv2_to_imgmsg(cvim = rgb_image_to_bridge, encoding = "rgb8")
-            image_to_msg.header.frame_id = 'camera'
-            image_to_msg.header.stamp = self.camera_info.header.stamp
-            self.camera_info_publisher_.publish(msg = self.camera_info)
-            self.image_from_sim_publisher_.publish(msg = image_to_msg)
-        
-    #publish camera parameters
-    def GetCameraInfo(self):
-        if self.camera_info is None:
-            self.camera_info = CameraInfo()
-            self.camera_info.header.frame_id = "camera"
-            self.camera_info.width = 640
-            self.camera_info.height = 480 
-            fx = 1000.0  # x-axis focal length
-            fy = 1000.0  # н-axis focal length
-            cx = 640.0   # optical center x-axis
-            cy = 480.0   # optical center н-axis
-            self.camera_info.distortion_model = "plumb_bob"
-            
-            self.camera_info.p = [fx, 0.0,   cx, 0.0,
-                                  0.0,  fy,  cy, 0.0, 
-                                  0.0,  0.0,   1.0, 0.0]
-            self.camera_info.k = [fx, 0.0,   cx,
-                                  0.0,  fy,  cy, 
-                                  0.0,  0.0,   1.0]
-            
-            k1 = 0.1  # radial distortion factor
-            k2 = 0.01  # second radial distortion factor
-            p1 = 0.001  # first tangential distortion factor
-            p2 = 0.002  # second tangential distortion factor
-            self.camera_info.d = [k1, k2, p1, p2, 0.0]
-        self.camera_info.header.stamp = self.get_clock().now().to_msg()
-
-def main(args = None):
-    rclpy.init(args = args)
-
-    image_from_airsim_node = ImageFromAirsimNode()
-    rclpy.spin(image_from_airsim_node)
-
-    rclpy.shutdown()
-        
-       
+def main(args=None):
+    run_node(ImageFromSimNode, args)
